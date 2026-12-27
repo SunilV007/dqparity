@@ -22,6 +22,8 @@ _CHECKS = {
     "duplicates": "repeated rows",
     "totals": "totals of the columns",
     "rows": "every row, by hash",
+    "history": "the periods of a history table",
+    "rules": "the rules given for a table",
 }
 # Words that depend on the run. Data can't hold these marks: they are not characters of any text.
 _HERE, _ROWS_GIVEN, _GIVEN, _GIVEN_COLUMN, _GIVEN_ROWS = (chr(0x10FFF9 + number) for number in range(5))
@@ -44,6 +46,7 @@ _KINDS = {
     "extra_in_target": f"Only in {_HERE}",
     "duplicate_in_target": f"Repeated in {_HERE}",
     "different": "Changed",
+    "breaks_rule": "Breaks a rule",
 }
 _COLUMNS = ("Status", "Table", _ROWS_GIVEN, f"Rows in {_HERE}", "Difference", "What was found")
 
@@ -191,11 +194,14 @@ def _text(value: object) -> str:
 
 
 def _connections(run: RunResult) -> list[str]:
-    return list(dict.fromkeys(table.source.split(": ", 1)[0] for table in run.tables if ": " in table.source))
+    loaded = (table.source for table in run.tables if table.compared)
+    return list(dict.fromkeys(source.split(": ", 1)[0] for source in loaded if ": " in source))
 
 
 def _title(run: RunResult) -> str:
-    if run.tables and all(table.transformed for table in run.tables):
+    if run.tables and not any(table.compared for table in run.tables):
+        return f"Rules in {_HERE}"
+    if run.tables and all(table.transformed or not table.compared for table in run.tables):
         return f"Transformations in {_HERE}"
     if any(table.transformed for table in run.tables):
         return f"Load and transformations in {_HERE}"
@@ -208,15 +214,22 @@ def _outcome(run: RunResult) -> str:
     forgotten = sum(item.side == "source" and not item.expected for item in run.not_checked)
     total = len(run.tables) + forgotten
     matching = counts[Status.PASS]
-    first = f"{matching} of {total} table{'' if total == 1 else 's'} match{'es' if matching == 1 else ''}."
+    ruled = _is_ruled(run)
+    good = "passed" if ruled else f"match{'es' if matching == 1 else ''}"
+    first = f"{matching} of {total} table{'' if total == 1 else 's'} {good}."
     parts = [
-        (counts[Status.FAIL], "differs", "differ"),
+        (counts[Status.FAIL], *(("failed", "failed") if ruled else ("differs", "differ"))),
         (counts[Status.ERROR], "couldn't be checked", "couldn't be checked"),
         (counts[Status.WARN], "has a warning", "have a warning"),
         (forgotten, "wasn't checked", "weren't checked"),
     ]
     rest = [f"{count} {one if count == 1 else many}" for count, one, many in parts if count]
     return f"{first} {', '.join(rest)}." if rest else first
+
+
+def _is_ruled(run: RunResult) -> bool:
+    """Whether any table has rules: then a table can fail without differing from anything."""
+    return any(check.check in ("rules", "history") for table in run.tables for check in table.checks)
 
 
 def _duration(seconds: float) -> str:
@@ -246,7 +259,7 @@ def _rows_counted(table: TableResult) -> tuple[str, str, str]:
             if source is not None and target is not None:
                 difference = str(int(target) - int(source))
                 return _number(source), _number(target), _number(difference, sign=True)
-    return "-", "-", "-"
+    return "-", _number(report.rows_ruled(table)), "-"
 
 
 def _reason(table: TableResult) -> str:
@@ -261,8 +274,9 @@ def _own_reason(table: TableResult) -> str:
     """One sentence on why the table has its status."""
     if table.status is Status.PASS:
         explained = next((check.message for check in table.checks if check.message.startswith("explained")), "")
-        return explained.capitalize()
-    order = ["rows", "row_count", "duplicates", "totals", "schema", "setup"]
+        ruled = "" if table.compared else ". ".join(check.message for check in table.checks)
+        return ruled or explained.capitalize()
+    order = ["rows", "row_count", "duplicates", "totals", "history", "rules", "schema", "setup"]
     worst = [check for check in table.checks if check.status is table.status]
     worst.sort(key=lambda check: order.index(check.check) if check.check in order else len(order))
     return report.one_line(worst[0].message) if worst else ""
@@ -397,6 +411,20 @@ def _totals(check: CheckResult) -> str:
     return "".join(parts)
 
 
+def _rules(check: CheckResult) -> str:
+    """Every rule, those that are broken first."""
+    if check.check not in ("rules", "history") or len(check.measures) < 2:
+        return ""
+    order = list(Status)
+    ruled = sorted(check.measures[1:], key=lambda measure: -order.index(measure.status))
+    rows = [
+        (_status(m.status), _text(m.message or ""), "-" if m.target_value is None else _text(_number(m.target_value)))
+        for m in ruled
+    ]
+    title = "Rules" if check.check == "rules" else "Versions and their periods"
+    return f"<h3>{title}</h3>" + _table(("Result", "Rule", "Rows that break it"), rows, numbers=(2,))
+
+
 def _differing_rows(table: TableResult, saved_to: str | None) -> str:
     if not table.mismatches:
         return ""
@@ -406,22 +434,26 @@ def _differing_rows(table: TableResult, saved_to: str | None) -> str:
         source, target = item.source_value, item.target_value
         # Masked values are often described alike, which tells the reader nothing.
         shown = item.column is not None and source != target
+        ruled = item.kind == "breaks_rule"
         rows.append(
             (
                 _KINDS[item.kind],
                 _text(keys),
                 _text(item.column or ""),
-                _text(report._value(source)) if shown else "",
-                _text(report._value(target)) if shown else "",
+                _text(report._value(source)) if shown and not ruled else "",
+                _text(report._value(target)) if shown or (ruled and item.column) else "",
                 _text(item.reason or ("differs" if item.column else "")),
             )
         )
     more = len(table.mismatches) - _SHOWN_ROWS
     rest = f"<p class='about'>{_text(report._more(more, saved_to))}</p>" if more > 0 else ""
-    head = ("What", "Row", "Column", _GIVEN, _HERE, "Likely reason")
+    kinds = [item.kind == "breaks_rule" for item in table.mismatches]
+    why = "Rule" if all(kinds) else "Likely reason or rule" if any(kinds) else "Likely reason"
+    head = ("What", "Row", "Column", _GIVEN, _HERE, why)
     used = [index for index in range(len(head)) if index < 2 or any(row[index] for row in rows)]
     listed = _table([head[index] for index in used], [[row[index] for index in used] for row in rows])
-    return f"<h3>Rows that differ</h3><p class='about'>A sample of them.</p>{listed}{rest}"
+    title = report._rows_title(table).capitalize()
+    return f"<h3>{title}</h3><p class='about'>A sample of them.</p>{listed}{rest}"
 
 
 def _where_rows_went(table: TableResult) -> str:
@@ -454,12 +486,14 @@ def _details(table: TableResult, saved_to: str | None) -> str:
     seconds = (table.finished_at - table.started_at).total_seconds()
     made_from = "Made from" if table.transformed else "Source"
     source = " + ".join(table.inputs) if table.transformed and len(table.inputs) > 1 else table.source
-    facts = [(made_from, source), (_HERE, table.target), ("Checked in", _duration(seconds))]
+    facts = [(made_from, source)] if table.compared else []
+    facts += [(_HERE, table.target), ("Checked in", _duration(seconds))]
     if table.cutoff:
         facts.append(("Cut-off", table.cutoff))
     if table.rechecked:
         facts.append(("Checked twice", "this is the second result"))
     parts = [_facts(facts), _where_rows_went(table), "<h3>Checks</h3>", _checks_table(table)]
+    parts += [_rules(check) for check in table.checks]
     parts += [_schema_problems(check) for check in table.checks]
     parts.append(_differing_rows(table, saved_to))
     parts += [_totals(check) for check in table.checks]
@@ -479,6 +513,8 @@ def _item(table: TableResult, saved_to: str | None, one_source: bool) -> str:
     source = table.source.split(": ", 1)[-1] if one_source else table.source
     # The table under test comes first, and for a load that is known by its name in the source.
     first, second = (table.target, f"from {source}") if table.transformed else (source, table.target)
+    if not table.compared:
+        first, second = table.target, "rules"
     counts = zip(_COLUMNS[2:5], _rows_counted(table), strict=True)
     numbers = "".join(
         f"<span class='number'><span class='label'>{title}</span>{_text(value)}</span>" for title, value in counts
@@ -519,6 +555,8 @@ def _compared(run: RunResult) -> str:
     ran = set().union(*done) if done else set()
     words = dict(_CHECKS)
     with_rows = sum("rows" in checks for checks in done)
+    if with_rules := sum("rules" in checks for checks in done):
+        words["rules"] += "" if with_rules == len(run.tables) else f" (in {with_rules} of {len(run.tables)} tables)"
     if with_rows < len(run.tables):
         words["rows"] = f"{words['rows']} (in {with_rows} of {len(run.tables)} tables only)"
     listed = "; ".join(words[name] for name in _CHECKS if name in ran)
@@ -531,11 +569,13 @@ def _compared(run: RunResult) -> str:
             notes.append("nothing was compared")
         elif unfinished:
             notes.append(f"didn't complete: {', '.join(dict.fromkeys(unfinished))}")
-        if left := [name for name in METRICS if name not in table.metrics]:
+        if not table.compared:
+            notes.append("only its rules were checked: it wasn't compared with another table")
+        elif left := [name for name in METRICS if name not in table.metrics]:
             notes.append(f"not validated: {', '.join(left)}")
         if table.rows_skipped:
             notes.append(table.rows_skipped)
-        elif completed and "rows" not in completed:
+        elif completed and "rows" not in completed and table.compared:
             notes.append("the rows weren't compared")
         if table.rows_columns:
             notes.append(f"rows compared in these columns only: {', '.join(table.rows_columns)}")
@@ -573,9 +613,9 @@ def _verdict(run: RunResult) -> str:
     counts = [(status, sum(table.status is status for table in run.tables)) for status in order]
     bar = "".join(f"<span class='{s.value}' style='flex:{count}'></span>" for s, count in counts if count)
     words = {
-        Status.PASS: "matched",
+        Status.PASS: "passed" if _is_ruled(run) else "matched",
         Status.WARN: "with a warning",
-        Status.FAIL: "differ",
+        Status.FAIL: "failed" if _is_ruled(run) else "differ",
         Status.ERROR: "couldn't be checked",
     }
     legend = "".join(f"<li class='{s.value}'><b>{count:,}</b>{_text(words[s])}</li>" for s, count in counts if count)
@@ -592,9 +632,16 @@ def _rows_in_all(run: RunResult) -> list[tuple[str, str]]:
     return [(_ROWS_GIVEN, f"{source:,}"), (f"Rows in {_HERE}", f"{target:,}")]
 
 
+def _rules_in_all(run: RunResult) -> list[tuple[str, str]]:
+    """How many of all rules hold."""
+    measures = [m for table in run.tables for c in table.checks if c.check == "rules" for m in c.measures[1:]]
+    held = sum(measure.status is Status.PASS for measure in measures)
+    return [("Rules that hold", f"{held:,} of {len(measures):,}")] if measures else []
+
+
 def _words(run: RunResult) -> dict[str, str]:
     """What the marks stand for: a transformation is compared with what it should give, not with a source."""
-    expected = any(table.transformed for table in run.tables)
+    expected = any(table.transformed for table in run.tables) or not any(table.compared for table in run.tables)
     return {
         _HERE: "Databricks" if run.platform == "databricks" else "Fabric",
         _ROWS_GIVEN: "Rows expected" if expected else "Rows in source",
@@ -616,11 +663,13 @@ def _page(run: RunResult) -> str:
     title = _title(run)
     started = run.started_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
     chosen = {name for table in run.tables for name in table.metrics}
+    some = f"{len(chosen)} of {len(METRICS)}"
     facts = [
         ("Started", f"{started} UTC"),
         ("Took", _duration((run.finished_at - run.started_at).total_seconds())),
         *_rows_in_all(run),
-        ("Metrics", f"all {len(METRICS)}" if len(chosen) == len(METRICS) else f"{len(chosen)} of {len(METRICS)}"),
+        *([("Metrics", f"all {len(METRICS)}" if len(chosen) == len(METRICS) else some)] if chosen else []),
+        *_rules_in_all(run),
         *([("Notebook", run.notebook)] if run.notebook else []),
     ]
     statuses = dict.fromkeys(table.status for table in report._failed_first(run))
@@ -635,8 +684,7 @@ def _page(run: RunResult) -> str:
         f"<p class='outcome'>{_text(_outcome(run))}</p>",
         _verdict(run),
         f"{_facts(facts)}</div>",
-        "<h2>Metrics</h2><p class='soft'>How many tables passed each one.</p>",
-        _metrics(run),
+        *(["<h2>Metrics</h2><p class='soft'>How many tables passed each one.</p>", _metrics(run)] if chosen else []),
         "<h2>Tables</h2><p class='soft'>Open a table to see every check on it. "
         + (
             "Start at the first step with an error.</p>"

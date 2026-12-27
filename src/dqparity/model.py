@@ -273,6 +273,19 @@ class JoinSpec:
 
 
 @dataclass(frozen=True)
+class HistorySpec:
+    """The columns of a history table that say when each version was valid."""
+
+    start: str
+    end: str
+    current: str | None = None  # a column that is true or 1 for the current version, or a condition
+    current_is_column: bool = True
+    no_end: date | None = None  # what stands for "no end" besides NULL; from the year 9999 on when left out
+    step_sql: str | None = None  # how long after a version's end the next one starts, as a Spark interval
+    gaps: Literal["fail", "warn", "ignore"] = "fail"
+
+
+@dataclass(frozen=True)
 class ExpectSpec:
     """How a transformed table is made from its input. Conditions come with the name they are reported by."""
 
@@ -286,6 +299,40 @@ class ExpectSpec:
     group_by: Mapping[str, str] = field(default_factory=dict)  # column -> expression, of a summed table
     totals: Mapping[str, str] = field(default_factory=dict)
     tolerance: Tolerance = Tolerance()  # for every number of a row
+    history: HistorySpec | None = None  # the table keeps old versions; only the current ones are compared
+
+
+RuleKind = Literal[
+    "unique",
+    "not_null",
+    "allowed",
+    "between",
+    "refers_to",
+    "conditions",
+    "fresh",
+    "one_current",
+    "start",
+    "order",
+    "overlap",
+    "gap",
+    "flag",
+    "unchanged",
+]  # the second line: what holds for the versions of a history table
+
+
+@dataclass(frozen=True)
+class RuleSpec:
+    """One rule that the rows of a table must keep."""
+
+    kind: RuleKind
+    name: str  # what it says, in words
+    columns: tuple[str, ...] = ()
+    severity: Status = Status.FAIL
+    values: tuple[Any, ...] = ()  # those allowed, or the lowest and the highest
+    sql: str = ""  # the condition, in the SQL of the table's engine
+    other: Relation | None = None  # the table that has the values
+    other_column: str | None = None
+    age: timedelta | None = None  # how old the newest value may be
 
 
 @dataclass(frozen=True)
@@ -307,6 +354,12 @@ class TableSpec:
     show_values: bool = False
     show_keys: bool = True
     expect: ExpectSpec | None = None  # for a transformed table: the source is its input
+    rules: tuple[RuleSpec, ...] = ()
+
+    @property
+    def compared(self) -> bool:
+        """Whether the table is compared with anything. A table can also have rules alone; its source is itself then."""
+        return bool(self.checks)
 
 
 DatabaseType = Literal["sqlserver", "postgres", "mysql"]
@@ -387,7 +440,7 @@ class CheckResult:
 class Mismatch:
     """One row, or one value of a row, that differs."""
 
-    kind: Literal["missing_in_target", "extra_in_target", "different", "duplicate_in_target"]
+    kind: Literal["missing_in_target", "extra_in_target", "different", "duplicate_in_target", "breaks_rule"]
     keys: dict[str, str | None]
     column: str | None = None
     source_value: str | None = None
@@ -419,6 +472,7 @@ class TableResult:
     rows_skipped: str | None = None  # why the rows weren't compared one by one
     rows_columns: tuple[str, ...] = ()  # the rows check compares only these, when given
     metrics: tuple[str, ...] = tuple(METRICS)  # what this table was to be validated for
+    compared: bool = True  # False for a table that only has rules
     transformed: bool = False  # compared with what a transformation should give, not with a copy
     rows_in: int | None = None  # rows of a transformation's input
     removed: tuple[tuple[str, int], ...] = ()  # what removed rows on purpose, and how many

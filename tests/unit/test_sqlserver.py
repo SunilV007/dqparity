@@ -669,6 +669,10 @@ def test_unity_wraps_the_query_as_spark_text():
             "[CONNECTION_NOT_FOUND] Cannot execute this command because the connection name `erp_conn` was not found.",
             "Check unity_connection",
         ),
+        (
+            "[FAILED_JDBC.CONNECTION] Failed JDBC jdbc:mysql: on the operation: Failed to connect to the database.",
+            "A server that offers no encrypted connections is one cause",
+        ),
         ("com.microsoft.sqlserver.jdbc.SQLServerException: Invalid object name 'dbo.x'.", "The table wasn't found"),
     ],
 )

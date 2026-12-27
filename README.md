@@ -1,7 +1,8 @@
 # dqparity
 
 Data quality validation for data engineers: dqparity proves that the tables you loaded match the source they came from, and
-that the tables you made from them hold what you meant. It compares columns, row counts, duplicates, column totals and the
+that the tables you made from them hold what you meant. It also checks rules on the data itself, such as unique keys and
+allowed values, and tables that keep history. It compares columns, row counts, duplicates, column totals and the
 rows themselves, says what differs and why, writes a report, keeps the results in Delta tables, and can stop a pipeline when
 something is wrong.
 
@@ -14,7 +15,7 @@ warehouse, PostgreSQL, MySQL and MariaDB itself. On Fabric it can also use the c
 so reach a server behind a gateway, or a source it can't query itself. Only `SELECT` runs against your tables.
 
 This is a beta. [What has been tested](#what-has-been-tested) says which platforms and databases were tried, and which weren't:
-gateways and databases such as Oracle and Snowflake are still to come, and on Databricks only tables were read so far.
+gateways and databases such as Oracle and Snowflake are still to come, and so are Databricks clusters and SQL warehouses.
 
 ## Start on Fabric
 
@@ -134,6 +135,40 @@ steps["gold.sales_by_month"] = dqparity.expect(
   `tolerance="0.1%"` allows small differences. Clean the rows in an earlier table: `columns`, `keep_latest` and `distinct`
   can't be used together with `totals`.
 
+### Tables that keep history
+
+A history table (SCD type 2) holds every version of a row, with the period in which it was valid:
+
+```python
+steps["gold.dim_customer"] = dqparity.expect(
+    "silver.customers",
+    keys="customer_id",
+    history={"from": "valid_from", "to": "valid_to", "current": "is_current"},
+)
+```
+
+The current rows are compared with the input, as for any other table. A changed customer without a new version, or a deleted
+one that is still current, is reported as a row that differs. A second check, `history`, looks at every version:
+
+| What must hold | A usual cause when it doesn't |
+|---|---|
+| A key has at most one current row | the old version wasn't closed |
+| Every version has a start, and none ends before it starts | wrong dates in the load |
+| The versions of a key don't overlap and leave no gap | a version was closed with the wrong date |
+| A version is current exactly when its end is open | the flag and the date were set by different steps |
+| A new version differs from the one before (a warning) | the load compares a column that always changes |
+
+- **No end** is NULL or a date from the year 9999 on. If your table writes another date, add `"end": "2999-12-31"`.
+- **Ends just before the next start.** By default a version ends at the moment the next one starts. If yours ends a day or a
+  millisecond earlier, add `"step": "1d"` or `"step": "1ms"`. The message suggests the right one.
+- **Keys that come back.** A customer who was deleted and returned leaves a gap. Add `"gaps": "ignore"`, or `"warn"`.
+- **The current row** is marked by a column that is true or 1. For anything else give a condition, such as
+  `"current": "status = 'A'"`. Without `current`, the version without an end is the current one.
+- **The input holds every key.** A key that is missing from it counts as deleted. If your input only holds the changes of a
+  day, compare with a table that has all keys.
+- To check the start of the current version too, say where it comes from: `columns={"valid_from": "updated_at"}`.
+- The table must be in the lakehouse or catalog, not in a warehouse.
+
 ### From the source to the last table
 
 ```python
@@ -144,6 +179,55 @@ dqparity.run([load, steps], report="Files/reports/shop.html")
 One run checks the load and every transformation, and the report shows them step by step. If a table is wrong, everything
 made from it says so and names the first wrong table, so that you start there. A table that matches its input also says so
 when that input is wrong: the transformation did its work, on wrong data.
+
+## Rules for the data
+
+A table can match its source and still hold bad data. Rules say what must be true for its rows, whatever it is made from:
+
+```python
+steps["gold.sales"] = dqparity.rules(
+    unique="sale_id",                                     # or ["order_id", "line"] for columns that are unique together
+    not_null=["customer_id", "amount"],
+    allowed={"status": ["paid", "open", "cancelled"]},
+    between={"amount": [0, 100000], "ordered_on": ["2020-01-01", None]},   # None: no limit on this side
+    refers_to={"customer_id": "gold.dim_customer.customer_id"},            # the value must be there
+    conditions={"ships after the order": "shipped_on >= ordered_on"},      # any SQL condition, under a name of your own
+    fresh={"loaded_at": "1d"},                            # the newest value is at most a day old
+    warn=dqparity.rules(not_null="email"),                # rules that only give a warning
+)
+dqparity.run([load, steps], report="Files/reports/shop.html")
+```
+
+The report lists every rule, how many rows break it, and a sample of them by key. The sample names rows by `keys=`, or else by
+the columns of a `unique` rule. Values are masked, as everywhere, unless you add `show_values=True`.
+
+- **Empty values** only break `not_null`. The other rules pass over them, and a condition that gives NULL for a row doesn't
+  break its rule either; the report says for how many rows that was so. Repeated NULLs don't break `unique`.
+- **An empty table** gives a warning, because its rules had nothing to look at.
+- **Together with a comparison.** `dqparity.expect(..., rules=dqparity.rules(...))` checks both. Rules for a table that the
+  same run loads, such as `steps["bronze.orders"]`, are added to that table's checks.
+- **Some rows of the other table.** `refers_to={"customer_id": {"table": "gold.dim_customer", "column": "customer_id",
+  "where": "is_current"}}` looks at these only.
+- **Dates.** An upper limit without a time, such as `"2026-01-31"`, includes that whole day. `fresh` takes `30m`, `12h` or
+  `2d`, and passes over dates more than a day in the future.
+- **A warehouse or database table** can have rules too: `dqparity.rules(..., target={"connection": "warehouse", "table":
+  "dbo.sales"})`. Its conditions are then in that database's own SQL.
+- **Several unique keys:** `unique=[["sale_id"], ["order_id", "line"]]`.
+- `metrics=` chooses what is compared. Rules are always checked.
+
+In a check file the same words stand under `rules`:
+
+```yaml
+name: gold.sales
+target: {table: gold.sales}
+rules:
+  unique: sale_id
+  not_null: [customer_id, amount]
+  allowed: {status: [paid, open, cancelled]}
+  between: {amount: [0, 100000]}
+  warn:
+    conditions: {ships after the order: "shipped_on >= ordered_on"}
+```
 
 ## The report
 
@@ -352,7 +436,7 @@ Put the notebook after the load and before anything that uses the data. Results 
 - `raise_on_fail=False` doesn't stop for a failed table, and returns the result: `result.passed`, `result.show()`, `result.to_dict()`.
 
 A table that fails is checked once more after 10 seconds, in case it was being loaded at that moment. (Not when only its
-schema is wrong, since that doesn't pass by itself.)
+schema is wrong or a rule is broken, since that doesn't pass by itself.)
 
 ## Check files
 
@@ -437,7 +521,7 @@ them and the results list them; add them to `ignore` to accept that.
   in the last digits from the decimal it was loaded into.
 - A `query` on a warehouse returns `uniqueidentifier` as if it were text. Make it a view, and name that as the `table`.
 - A table that Databricks Lakeflow Connect keeps with history (SCD type 2) also holds old versions of rows. Give the target
-  `filter: "__END_AT IS NULL"`.
+  `filter: "__END_AT IS NULL"`. Its versions can be checked as well: see [Tables that keep history](#tables-that-keep-history).
 - SQL Server can't read memory-optimized tables in a snapshot, so over ODBC their check ends as an error. Give them a
   connection with `driver: jdbc`.
 
@@ -687,11 +771,12 @@ with a hash. Errors from the database are stored with quoted values taken out.
 | Synapse, Greenplum, Vertica, Informix, Presto, Access, Cassandra, Data Explorer, Cosmos DB, Salesforce, Dynamics | never |
 | Gateways | not yet |
 | Databricks serverless compute (Spark 4.2) | tested with tables of Unity Catalog on both sides: a load and a transformation, right and with planted errors, saved results and the report |
-| Reading a database from Databricks | PostgreSQL and MySQL by server name, from serverless compute: 12 tables of two public databases matched, and four planted errors were found. A Unity Catalog connection, SQL Server and a secret scope: not yet |
+| Reading a database from Databricks | PostgreSQL and MySQL by server name, from serverless compute: 12 tables of two public databases matched, and four planted errors were found. The same with the password in a secret scope, and through Unity Catalog connections to PostgreSQL (FlyBase) and MySQL 8.0 (Rfam). Those servers have an empty password. SQL Server: not yet |
 | Databricks clusters and SQL warehouses | not yet |
 | Transformations | on Fabric Runtime 1.3 and 2.0 and on Databricks: a shop with two sources and 1,000,000 orders, from the load to monthly totals. The right tables passed, and 15 wrong versions, such as a missing source, an inner join that drops orders and a wrong month, were each found with the right reason. On Fabric also a warehouse table made from one lakehouse table |
+| Rules and history tables | on Fabric Runtime 1.3 and 2.0 and on Databricks: 1,000,000 sales, and 100,000 customers with their history. The two right tables passed, and 14 wrong versions were each found with the right rule, such as an old version that wasn't closed, a customer that doesn't exist and data that is three days old. Rules also on a table in a Fabric warehouse and in a SQL database |
 | SQL Server on a server of your own, on-premises networks | not yet |
-| Sign-in with a service principal, Key Vault or Unity Catalog connection | not yet |
+| Sign-in with a service principal or Key Vault | not yet |
 | A sign-in that has only `SELECT` | not yet |
 
 A shop database of 20 tables was loaded from MySQL and from PostgreSQL, with ten errors planted, among them a table that was

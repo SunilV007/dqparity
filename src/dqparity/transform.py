@@ -17,6 +17,7 @@ from .connections.spark_table import SparkSide
 from .errors import ConfigError
 from .model import CheckResult, Column, Family, Field, JoinSpec, Pairing, Relation, Side, Status, TableSpec
 from .rows import Cause, Kind, RowsOutcome, Texts
+from .rulebook import only_rules
 
 # Columns added to the input while its rows are sorted into kept and removed.
 _FIRST, _ORDER, _RANK, _STEP = "dqparity_first", "dqparity_order", "dqparity_rank", "dqparity_step"
@@ -39,8 +40,10 @@ def expect(
     distinct: bool = False,
     group_by: str | Sequence[str] | Mapping[str, str] | None = None,
     totals: Mapping[str, str] | None = None,
+    history: Mapping[str, Any] | None = None,
     tolerance: str | float | None = None,
     ignore: Sequence[str] | str | None = None,
+    rules: Mapping[str, Any] | None = None,
     **options: Any,
 ) -> dict[str, Any]:
     """What a transformed table should hold, as the words of a check file.
@@ -57,6 +60,13 @@ def expect(
     "on": "customer_id = c.customer_id"}} makes c.full_name usable in every expression. It keeps rows without a match,
     unless "how" is "inner". A summed table has `group_by`, its groups, and `totals`, an expression for each total.
     `tolerance` is how far a number may be off, such as 0.01 or "0.1%".
+
+    `history` is for a table that keeps old versions (SCD type 2): {"from": "valid_from", "to": "valid_to", "current":
+    "is_current"}. The current rows are compared with the input, and the periods of all versions are checked. "end" is
+    the date that stands for no end, when it isn't empty or in the year 9999. "step" is how long after an end the next
+    version starts, such as "1d", and "gaps" is "warn" or "ignore" when a key may be away for a while.
+
+    `rules`, made with `dqparity.rules`, are checked on the table as well.
     """
 
     def many(value: Any) -> Any:
@@ -72,6 +82,7 @@ def expect(
         "columns": None if columns is None else dict(columns),
         "group_by": many(group_by),
         "totals": totals,
+        "history": history,
         "tolerance": tolerance,
     }
     made_from = {"table": source, "query": query}
@@ -80,6 +91,7 @@ def expect(
         "keys": None if keys is None else list(many(keys)),
         "expect": {name: _plain(value) for name, value in expected.items() if value is not None},
         "columns": None if ignore is None else {"ignore": list(many(ignore))},
+        "rules": None if rules is None else only_rules(rules),
         **options,
     }
     return {name: value for name, value in document.items() if value is not None}
@@ -101,12 +113,16 @@ class Transformations(MutableMapping[str, dict[str, Any]]):
             self[name] = expected  # type: ignore[assignment]
 
     def __setitem__(self, name: str, expected: Mapping[str, Any]) -> None:
-        rules = expected.get("expect") if isinstance(expected, Mapping) else None
-        united = isinstance(rules, Mapping) and rules.get("union")
-        if not isinstance(expected, Mapping) or not ("source" in expected or united):
-            raise ConfigError(f'{name}: say what the table should hold with dqparity.expect("bronze.table", ...).')
+        made = expected.get("expect") if isinstance(expected, Mapping) else None
+        united = isinstance(made, Mapping) and made.get("union")
+        if not isinstance(expected, Mapping) or not ("source" in expected or united or "rules" in expected):
+            raise ConfigError(
+                f'{name}: say what the table should hold with dqparity.expect("bronze.table", ...), or give it '
+                "dqparity.rules(...)."
+            )
         document = {"name": name, "target": {"table": name}, **expected}
-        document.setdefault("expect", {})
+        if "source" in expected or united:
+            document.setdefault("expect", {})
         self._documents[name] = document
 
     def __getitem__(self, name: str) -> dict[str, Any]:
@@ -124,7 +140,7 @@ class Transformations(MutableMapping[str, dict[str, Any]]):
     def __repr__(self) -> str:
         lines = []
         for name, document in self._documents.items():
-            lines.append(f"{_made_from(document)} -> {name}")
+            lines.append(f"{_made_from(document)} -> {name}" if "expect" in document else f"rules -> {name}")
         return "\n".join(lines) or "no transformations"
 
     def documents(self) -> list[dict[str, Any]]:
@@ -209,6 +225,7 @@ class ExpectedSide(SparkSide):
             if name.casefold() in {column.name.casefold() for column in self._input}:
                 raise ConfigError(f"{spec.name}: join.{name} has the name of a column of {label}. Give it another one.")
         self._grouped = bool(self._expect.totals)
+        self._periods: frozenset[str] = frozenset()
         self._label = label
         self._chosen = self._choose(target.columns())
         super().__init__(given[0]._spark, Relation(query=self._result_sql()), label)
@@ -288,6 +305,15 @@ class ExpectedSide(SparkSide):
         """The columns that an expression gives. Its type is Spark's choice, so it can be wider than needed."""
         return frozenset(name.casefold() for name in (*self._expect.columns, *self._expect.totals))
 
+    def without(self, names: frozenset[str]) -> None:
+        """Columns that another check looks at, so that they aren't reported as unknown."""
+        self._periods = names
+
+    @property
+    def compared(self) -> list[str]:
+        """The names of the expected columns."""
+        return list(self._chosen)
+
     def gaps(self, pairing: Pairing) -> list[tuple[str, str]]:
         """Columns that nothing is known about, on both sides: they can't be checked, so they are named."""
         place = "expect.totals or group_by" if self._grouped else "expect.columns"
@@ -295,6 +321,8 @@ class ExpectedSide(SparkSide):
         for column in pairing.extra:
             where = next((name for name, columns in self._beside.items() if _has(columns, column.name)), None)
             hint = f". {where} has it: add {column.name}: {where}.{column.name}" if where and not self._grouped else ""
+            if column.name.casefold() in self._periods:
+                continue  # the history check looks at them
             unknown.append((column.name, f"not in the input, and {place} doesn't say what it holds{hint}"))
         if self._grouped:
             return unknown
@@ -445,11 +473,13 @@ class ExpectedSide(SparkSide):
 
         def cause(kind: Kind, key_hash: str, expected: list[Texts], there: list[Texts]) -> str | None:
             if kind == "missing_in_target":
-                return came.get(key_hash)
+                return came.get(key_hash) or ("the key has no current row" if self._expect.history else None)
             dropped = gone.get(key_hash, [])
             too_many = Counter(there) - Counter(expected)
             rule = next((rule for texts, rule in dropped if texts in too_many), None)
             if rule is None and kind == "extra_in_target":
+                if not dropped and self._expect.history and not expected:
+                    return "its key isn't in the input any more, so its last version should have been closed"
                 if not dropped:
                     return "no row of the input gives this one"
                 rule = dropped[0][1]

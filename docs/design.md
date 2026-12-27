@@ -48,6 +48,8 @@ This file is the contract between modules. If code and this file disagree, fix o
 | `checks.py` | schema, row count and totals |
 | `duplicates.py` | repeated keys and rows |
 | `transform.py` | what a transformed table should hold, as a query over its input |
+| `rulebook.py` | rules on the data of one table |
+| `history.py` | the periods of a history table (SCD type 2) |
 | `rows.py` | exact row matching |
 | `runner.py` | `run(...)`: cut-off, threads, re-check, stop |
 | `report.py` | text and HTML summaries |
@@ -1280,3 +1282,39 @@ expect:
   tables' names (the last two parts are enough) and sets `step`, `inputs` and `broken_inputs`: the first wrong tables upstream.
   A status never changes because of another table.
 - In the page, a run of only transformations says "expected" for "source", and lists where the rows went.
+
+## 18. Rules (`rulebook.py`)
+
+- `config._rules` turns the `rules` group into `RuleSpec`s, those under `warn` with severity WARN. Each has its text (`name`),
+  which is what results and reports show. `rules()` returns the words of a check file. The module isn't called `rules`,
+  because importing it would replace the function `dqparity.rules`.
+- **A table with rules only** has no `checks`, `TableSpec.compared` is false, its source is its target and `_read_from` gives
+  nothing. `metrics` doesn't change it. In a run of several lists, `_with_rules` adds the rules to a table that the run
+  compares anyway, when it is the same table.
+- `RuleBook` writes its SQL with the target's dialect, and only uses what every engine knows, so a warehouse can have rules.
+  Rules on single rows are counted in one query. When that query fails, each rule gets its own, so that one bad expression
+  doesn't hide the others. `unique` and `refers_to` have a query each.
+- **NULL** breaks only `not_null`. No condition is written as `x IS NULL` on a predicate, which T-SQL doesn't have: a `CASE`
+  that neither the condition nor its opposite meets counts the rows for which a condition gives NULL.
+- **Constants** are written in the column's own type, so that the column is never converted. A day as the upper limit of a
+  date-time means before the next day. A clock reading for a column of moments is in the check's `time_zone`.
+- **References** use `NOT EXISTS`. A text column against another type is compared as comparison text (section 6).
+- `fresh` counts the rows between now minus the age and a day from now, by the target's clock. When there are none, a second
+  query reads how old the newest is.
+- The rules look at the whole table, whatever the cut-off. The first measure of the check is the number of rows, and each other
+  one is a rule: `metric` is its kind, `target_value` the rows that break it and `message` its text. Sampled rows are
+  mismatches of the kind `breaks_rule`, with the rule as the reason.
+- A broken rule alone doesn't cause a second check.
+
+## 19. History tables (`history.py`)
+
+- `expect.history` makes a `HistorySpec`. The target must be a Spark table and `keys` are required.
+- The runner adds the condition for the current row to the target's filter, so all comparisons see the current rows only. The
+  columns for the period and the flag aren't reported as unknown, since the `history` check looks at them; an
+  expression under `expect.columns` compares them as well.
+- `History.check` reads the whole table once: windows over the versions of each key give the start of the next version, the
+  number of current ones and whether the compared columns are the same as in the version before. Every problem is a
+  condition on that, counted together and sampled apart.
+- Ends and starts are compared as moments when either column holds moments, and as clock readings otherwise.
+- When every version leaves the same gap, the table ends its periods just before the next one, and the message suggests `step`.
+- Results have the same form as those of rules. A version without a change is a warning, since the data is still right.

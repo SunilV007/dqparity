@@ -125,7 +125,7 @@ def test_notebook_is_clean_and_its_code_parses(path):
 
     code = [cell for cell in notebook["cells"] if cell["cell_type"] == "code"]
 
-    assert 0 < len(code) <= 6
+    assert 0 < len(code) <= 7
     for cell in code:
         assert cell["outputs"] == [] and cell["execution_count"] is None
         lines = "".join(cell["source"]).splitlines()

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "dqparity"
-version = "0.6.0"
+version = "0.7.0"
 description = "Data quality validation for data engineers: proves that loaded tables match their source."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -24,6 +24,11 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
     "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/SunilV007/dqparity"
+Changes = "https://github.com/SunilV007/dqparity/blob/main/CHANGELOG.md"
+Issues = "https://github.com/SunilV007/dqparity/issues"
 
 [project.optional-dependencies]
 odbc = ["pyodbc>=5.0"]

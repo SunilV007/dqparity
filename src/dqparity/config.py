@@ -23,9 +23,11 @@ from .model import (
     ConnectionSpec,
     CutoffSpec,
     ExpectSpec,
+    HistorySpec,
     JoinSpec,
     PartSpec,
     Relation,
+    RuleSpec,
     Settings,
     SideSpec,
     Status,
@@ -75,6 +77,7 @@ _TABLE_KEYS = (
     "show_values",
     "show_keys",
     "expect",
+    "rules",
 )
 _NESTED_KEYS = {
     "source": ("connection", "table", "query", "copy", "power_query", "filter"),
@@ -103,9 +106,14 @@ _EXPECT_KEYS = (
     "group_by",
     "totals",
     "tolerance",
+    "history",
 )
+_HISTORY_KEYS = ("from", "to", "current", "end", "step", "gaps")
 _PART_KEYS = ("table", "query", "columns", "where")
 _JOIN_KEYS = ("table", "query", "on", "how", "where", "many")
+_RULE_KEYS = ("unique", "not_null", "allowed", "between", "refers_to", "conditions", "fresh")
+_REFERENCE_KEYS = ("table", "column", "where")
+_VALUES_NAMED = 5
 _PLAIN_NAME = re.compile(r"[A-Za-z_]\w*")
 _LEVELS = ("fail", "warn", "ignore")
 
@@ -121,6 +129,15 @@ _SECRET_HELP = '{key_vault: "https://x.vault.azure.net/", secret: name}, {scope:
 
 _VARIABLE = re.compile(r"\$\$\{|\$\{([^}]*)\}")
 _DURATION = re.compile(r"\s*(\d+)\s*([smhd])\s*")
+_STEP = re.compile(r"\s*(\d+)\s*(us|ms|s|m|h|d)\s*")
+_STEP_UNITS = {
+    "us": "MICROSECOND",
+    "ms": "MILLISECOND",
+    "s": "SECOND",
+    "m": "MINUTE",
+    "h": "HOUR",
+    "d": "DAY",
+}
 _DURATION_UNITS = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
 # What gives another value each time it is calculated, so that the expected value can't be known.
 _CHANGING = re.compile(
@@ -393,7 +410,7 @@ def _settings(root: _Section) -> Settings:
             prefix = written
         elif written is not None:
             results.problem("prefix", "may hold only letters, digits and underscores.")
-    defaults = root.section("defaults", [key for key in _TABLE_KEYS if key not in ("name", "expect")])
+    defaults = root.section("defaults", [key for key in _TABLE_KEYS if key not in ("name", "expect", "rules")])
     if defaults:
         for key, allowed in _NESTED_KEYS.items():
             defaults.section(key, allowed)
@@ -699,9 +716,12 @@ def _table(document: _Section, default_name: str | None, settings: Settings) -> 
         if root.data.get("source") is not None:
             root.problem("source", "isn't used with expect.union, which names the sources. Remove one of them.")
         source: SideSpec | None = SideSpec(union[0].relation)
+    elif document.data.get("rules") is not None and not {"source", "expect", "checks"} & set(document.data):
+        return _only_rules(root, name, settings, before)
     else:
         source = _side(root, "source", settings)
     target = _side(root, "target", settings)
+    rules = _rules(root, target, settings)
     keys = root.names("keys") or ()
     rename, ignore = _columns(root)
     cutoff = _cutoff(root, rename)
@@ -733,7 +753,165 @@ def _table(document: _Section, default_name: str | None, settings: Settings) -> 
         show_values=show_values,
         show_keys=show_keys,
         expect=expect,
+        rules=rules,
     )
+
+
+def _only_rules(root: _Section, name: str | None, settings: Settings, before: int) -> TableSpec | None:
+    """A table that isn't compared with anything. The defaults for comparing don't concern it."""
+    target = _side(root, "target", settings)
+    rules = _rules(root, target, settings)
+    on_fail = root.choice("on_fail", ("stop", "continue"), "stop")
+    recheck, recheck_wait = _recheck(root)
+    keys, time_zone = root.names("keys") or (), _time_zone(root)
+    show_values, show_keys = root.flag("show_values", False), root.flag("show_keys", True)
+    if len(root.problems) > before or name is None or target is None:
+        return None
+    return TableSpec(
+        name=name,
+        source=target,
+        target=target,
+        checks=(),
+        rules=rules,
+        stop_on_fail=on_fail == "stop",
+        recheck=recheck,
+        recheck_wait=recheck_wait,
+        keys=keys,
+        time_zone=time_zone,
+        show_values=show_values,
+        show_keys=show_keys,
+    )
+
+
+def _rules(root: _Section, target: SideSpec | None, settings: Settings) -> tuple[RuleSpec, ...]:
+    """The rules of a table: those that fail it, and those under warn."""
+    section = root.section("rules", (*_RULE_KEYS, "warn"))
+    if section is None:
+        return ()
+    connection = target.connection if target else None
+    found = _rules_in(section, Status.FAIL, _sql_rules(connection, settings))
+    milder = section.section("warn", _RULE_KEYS)
+    if milder:
+        found += _rules_in(milder, Status.WARN, _sql_rules(connection, settings))
+    if not found and not section.problems:
+        section.problem(None, f"is empty. The rules are {', '.join(_RULE_KEYS)}.")
+    return tuple(found)
+
+
+def _rules_in(section: _Section, severity: Status, sql_rules: tuple[_Sql, ...]) -> list[RuleSpec]:
+    found: list[RuleSpec] = []
+
+    def add(kind: Any, name: str, *columns: str, **given: Any) -> None:
+        found.append(RuleSpec(kind, name, columns, severity, **given))
+
+    def each(key: str) -> Iterator[tuple[_Section, str, Any]]:
+        """The columns that a kind of rule is given for, and what it says about each."""
+        group = section.section(key)
+        for column, value in (group.data if group else {}).items():
+            assert group is not None
+            if group.name_value(column, column):
+                yield group, column, value
+
+    unique = section.data.get("unique")
+    together: list[Any] = [] if unique is None else [unique]
+    if isinstance(unique, list | tuple) and _is_nested(unique):
+        together = list(unique)
+    for index, names in enumerate(together):
+        path = f"unique[{index}]" if _is_nested(unique) else "unique"
+        columns = _column_names(section, path, names)
+        if columns:
+            are = "is unique" if len(columns) == 1 else "are unique together"
+            add("unique", f"{', '.join(columns)} {are}", *columns)
+    if section.data.get("not_null") is not None:
+        for column in _column_names(section, "not_null", section.data["not_null"]):
+            add("not_null", f"{column} always has a value", column)
+    for group, column, values in each("allowed"):
+        given = [value for value in values if value is not None] if isinstance(values, list | tuple) else []
+        if not given:
+            group.problem(column, "must be a list of the values it may have, such as [paid, open].")
+            continue
+        more = f" or {len(given) - _VALUES_NAMED} more" if len(given) > _VALUES_NAMED else ""
+        named = ", ".join(str(value) for value in given[:_VALUES_NAMED])
+        add("allowed", f"{column} is {'one of ' if len(given) > 1 else ''}{named}{more}", column, values=tuple(given))
+    for group, column, limits in each("between"):
+        if not isinstance(limits, list | tuple) or len(limits) != 2 or all(limit is None for limit in limits):
+            group.problem(column, "must be the lowest and highest value, such as [0, 100]. One of them can be null.")
+            continue
+        low, high = limits
+        if low is not None and high is not None and type(low) is type(high) and low > high:
+            group.problem(column, "has the higher value first.")
+        between = f"between {low} and {high}" if None not in limits else ""
+        between = between or (f"at least {low}" if high is None else f"at most {high}")
+        add("between", f"{column} is {between}", column, values=(low, high))
+    for group, column, there in each("refers_to"):
+        other = _reference(group, column, there)
+        if other:
+            relation, name, only = other
+            add("refers_to", f"{column} is in {relation.what}.{name}{only}", column, other=relation, other_column=name)
+    for group, column, age in each("fresh"):
+        try:
+            duration = parse_duration(age)
+        except ConfigError as error:
+            group.problem(column, f"is wrong: {error}")
+            continue
+        written = age if isinstance(age, str) else str(duration)
+        add("fresh", f"the newest {column} is at most {_in_words(written)} old", column, age=duration)
+    for name, condition in _conditions(section, "conditions", sql_rules):
+        add("conditions", name, sql=condition)
+    return found
+
+
+def _is_nested(value: Any) -> bool:
+    """A list with a list in it, for several rules in place of one."""
+    return isinstance(value, list | tuple) and any(isinstance(item, list | tuple) for item in value)
+
+
+def _column_names(section: _Section, path: str, value: Any) -> tuple[str, ...]:
+    """One column or a list of them."""
+    if isinstance(value, str):
+        value = [value]
+    return _Section({path: value}, section.origin, section.path, section.problems).names(path) or ()
+
+
+def _in_words(duration: str) -> str:
+    """Such as "2 days" for 2d."""
+    match = _DURATION.fullmatch(duration)
+    if not match:
+        return duration
+    unit = _DURATION_UNITS[match[2]]
+    return f"{match[1]} {unit.removesuffix('s') if match[1] == '1' else unit}"
+
+
+def _reference(group: _Section, column: str, there: Any) -> tuple[Relation, str, str] | None:
+    """The table and column that hold the values, given as schema.table.column or a group, and the filter in words."""
+    conditions: tuple[tuple[str, str], ...] = ()
+    if isinstance(there, Mapping):
+        section = group.child(column, there, _REFERENCE_KEYS)
+        assert section is not None
+        table, name = section.text("table"), section.text("column") or column
+        conditions = _conditions(section, "where")
+        if table is None:
+            section.problem("table", "is missing.")
+            return None
+    else:
+        written = group.name_value(column, there)
+        if written is None:
+            return None
+        table, name = written, ""
+    try:
+        parts = split_name(table)
+    except ConfigError as error:
+        group.problem(column, f"is wrong: {error}")
+        return None
+    if not name:
+        if len(parts) < 2:
+            group.problem(column, "must name the table and its column, such as gold.dim_customer.customer_id.")
+            return None
+        *rest, name = parts
+        parts = tuple(rest)
+    where = " AND ".join(f"({condition}\n)" for _, condition in conditions) or None
+    said = f", where {' and '.join(words for words, _ in conditions)}" if conditions else ""
+    return Relation(table=parts, filter=where), name, said
 
 
 def _expect(
@@ -790,7 +968,16 @@ def _expect(
             tolerance = parse_tolerance(section.data["tolerance"])
         except ConfigError as error:
             section.problem("tolerance", str(error))
+    history = _history(section)
+    if history and totals:
+        section.problem("history", "isn't used with totals.")
+    if history and not keys:
+        root.problem("keys", "is missing. A history table has several versions of each key.")
+    target = root.data.get("target")
+    if history and isinstance(target, Mapping) and target.get("connection") is not None:
+        section.problem("history", "needs a table of the lakehouse or catalog, not one behind a connection.")
     return ExpectSpec(
+        history=history,
         union=union,
         joins=_joins(section),
         group_by=group_by,
@@ -801,6 +988,39 @@ def _expect(
         keep_latest=latest,
         where_latest=after,
         distinct=distinct,
+    )
+
+
+def _history(section: _Section) -> HistorySpec | None:
+    """The columns that say when a version was valid."""
+    group = section.section("history", _HISTORY_KEYS)
+    if group is None:
+        return None
+    start, end, current = group.text("from"), group.text("to"), group.text("current")
+    for key, name in (("from", start), ("to", end)):
+        if name is None and group.data.get(key) is None:
+            group.problem(key, "is missing. Name the column that holds it, such as valid_from or valid_to.")
+    is_column = current is None or _PLAIN_NAME.fullmatch(current.strip()) is not None
+    if current is not None:
+        current = current.strip() if is_column else _expression(group, "current", current)
+    written = _moment(group.data["end"]) if group.data.get("end") is not None else None
+    no_end = written if isinstance(written, date) else None
+    if group.data.get("end") is not None and no_end is None:
+        group.problem("end", "must be the date that stands for no end, such as 2999-12-31.")
+    step = group.data.get("step")
+    match = _STEP.fullmatch(step) if isinstance(step, str) else None
+    if step is not None and match is None:
+        group.problem("step", "must be a time such as 1d, 1s, 1ms or 1us: how long after an end the next one starts.")
+    if start is None or end is None:
+        return None
+    return HistorySpec(
+        start=start,
+        end=end,
+        current=current,
+        current_is_column=is_column,
+        no_end=no_end,
+        step_sql=f"'{match[1]}' {_STEP_UNITS[match[2]]}" if match else None,
+        gaps=group.choice("gaps", _LEVELS, "fail"),
     )
 
 
@@ -899,8 +1119,11 @@ def _joins(section: _Section) -> tuple[JoinSpec, ...]:
     return tuple(joins)
 
 
-def _conditions(section: _Section, key: str) -> tuple[tuple[str, str], ...]:
-    """One condition, a list of them, or conditions under a name of their own. All must hold."""
+def _conditions(section: _Section, key: str, sql_rules: tuple[_Sql, ...] | None = None) -> tuple[tuple[str, str], ...]:
+    """One condition, a list of them, or conditions under a name of their own. All must hold.
+
+    With `sql_rules` they are in the SQL of a database, and may use the current time.
+    """
     written = section.data.get(key)
     if written is None:
         return ()
@@ -912,7 +1135,14 @@ def _conditions(section: _Section, key: str) -> tuple[tuple[str, str], ...]:
         items = [("", key, written)]
     found = []
     for name, path, value in items:
-        condition = _expression(section, path, section.name_value(path, value))
+        written = section.name_value(path, value)
+        if sql_rules is None:
+            condition = _expression(section, path, written)
+        elif written and all(_has_semicolon(written, rule) for rule in sql_rules):
+            section.problem(path, "has a semicolon. Give one expression, without it.")
+            continue
+        else:
+            condition = written
         if condition:
             found.append((name or " ".join(condition.split()), condition))
     return tuple(found)
@@ -1282,7 +1512,7 @@ def choose_metrics(specs: Sequence[TableSpec], metrics: str | Sequence[str] | No
         found = [written.get(cast(Any, kind)) or CheckSpec(cast(Any, kind)) for kind in kinds]
         return tuple(replace(check, metrics=totals) if check.kind == "totals" else check for check in found)
 
-    return [replace(spec, checks=chosen(spec)) for spec in specs]
+    return [replace(spec, checks=chosen(spec)) if spec.compared else spec for spec in specs]
 
 
 def _recheck(root: _Section) -> tuple[bool, timedelta]:

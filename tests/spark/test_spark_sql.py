@@ -747,9 +747,10 @@ COLLATED = {
 def test_columns_of_several_collations(spark, dialect, trim):
     if spark.version < "4.0":
         pytest.skip("this Spark has no collations")
-    rows = [("ABC ",) * 5, ("abc ",) * 5, ("\u00e9\u00a0\u3000 ",) * 5]
+    collated = {name: kind for name, kind in COLLATED.items() if spark.version >= "4.1" or not kind.endswith("_RTRIM")}
+    rows = [(text,) * len(collated) for text in ("ABC ", "abc ", "\u00e9\u00a0\u3000 ")]
     view = f"dqparity_{uuid.uuid4().hex}"
-    selects = ", ".join(f"CAST(v AS STRING){kind.removeprefix('STRING')} AS {name}" for name, kind in COLLATED.items())
+    selects = ", ".join(f"CAST(v AS STRING){kind.removeprefix('STRING')} AS {name}" for name, kind in collated.items())
     values = ", ".join(f"({sql_value(row[0], 'STRING')})" for row in rows)
     spark.sql(f"SELECT {selects} FROM VALUES {values} AS t(v)").createOrReplaceTempView(view)
     found_types = dict(spark.table(view).dtypes)

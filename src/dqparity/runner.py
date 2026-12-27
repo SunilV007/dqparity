@@ -23,6 +23,7 @@ from .connections import open_side, sign_in
 from .connections.spark_table import SparkSide
 from .dialects.base import shared_encoding
 from .errors import CheckFailed, ConfigError, DQParityError, LoginFailed, describe
+from .history import History
 from .mapping import TableMap
 from .model import (
     METRICS,
@@ -47,6 +48,7 @@ from .model import (
     Tolerance,
     Window,
 )
+from .rulebook import RuleBook
 from .transform import ExpectedSide, Transformations
 
 Opener = Callable[[SideSpec], Side]
@@ -163,13 +165,34 @@ def _load_all(
             documents = item.documents() if isinstance(item, Transformations) else item
             specs[index] = config.load_checks(documents, shared, variables)
     named: dict[str, TableSpec] = {}
-    for spec in (spec for index in range(len(items)) for spec in specs[index]):
+    for spec in _with_rules([spec for index in range(len(items)) for spec in specs[index]]):
         if spec.name.casefold() in named:  # such as customers of two sources: their names here tell them apart
             spec = replace(spec, name=spec.target.relation.what)
         if spec.name.casefold() in named:
             raise ConfigError(f"{spec.name} is checked twice in this run. Give each table once, or its own name.")
         named[spec.name.casefold()] = spec
     return shared, list(named.values()), not_checked
+
+
+def _with_rules(specs: Sequence[TableSpec]) -> list[TableSpec]:
+    """The tables, where one that only has rules joins the check of the same table, so that it is reported once."""
+
+    def place(spec: TableSpec) -> tuple[str, ...]:
+        return tuple(part.casefold() for part in spec.target.relation.table or ())
+
+    found = [spec for spec in specs if spec.compared]
+    for spec in (spec for spec in specs if not spec.compared):
+        same = [
+            index
+            for index, other in enumerate(found)
+            if place(spec) and place(spec) == place(other) and spec.target.connection == other.target.connection
+        ]
+        if same:
+            other = found[same[0]]
+            found[same[0]] = replace(other, rules=(*other.rules, *spec.rules), keys=other.keys or spec.keys)
+        else:
+            found.append(spec)
+    return found
 
 
 def _refuse_self_comparison(specs: list[TableSpec]) -> None:
@@ -193,6 +216,8 @@ def _refuse_self_comparison(specs: list[TableSpec]) -> None:
 
 def _read_from(spec: TableSpec) -> list[tuple[SideSpec, Relation]]:
     """Everything that a table is made from."""
+    if not spec.compared:
+        return []
     if spec.expect is None:
         return [(spec.source, spec.source.relation)]
     parts = [part.relation for part in spec.expect.union] or [spec.source.relation]
@@ -228,9 +253,10 @@ def _link(specs: Sequence[TableSpec], tables: Sequence[TableResult]) -> None:
                 if other != number and table and any(reads(relation, table) for relation in relations)
             ]
         )
-    if any(spec.expect is None for spec in specs):  # the load is a step of its own
-        for spec, table in zip(specs, tables, strict=True):
-            table.step = 1 if spec.expect is None else 2
+    loaded = [spec.expect is None and spec.compared for spec in specs]
+    if any(loaded):  # the load is a step of its own
+        for is_loaded, table in zip(loaded, tables, strict=True):
+            table.step = 1 if is_loaded else 2
     for _ in specs:  # a table's step is settled after as many rounds as there are steps before it
         for number, others in enumerate(inputs):
             if others:
@@ -386,8 +412,12 @@ def run_table(spec: TableSpec, opener: Opener) -> TableResult:
 
 
 def _worth_rechecking(result: TableResult) -> bool:
-    """A wrong schema stays wrong, so only other failures are worth a second look."""
-    return any(check.check != "schema" and check.status in _BROKEN for check in result.checks)
+    """A wrong schema and a broken rule stay as they are, so only other failures are worth a second look."""
+    return any(
+        check.status in _BROKEN and (check.check not in ("schema", "rules", "history") or check.status is Status.ERROR)
+        for check in result.checks
+        if check.check != "schema"
+    )
 
 
 @dataclass
@@ -487,6 +517,27 @@ class _Attempt:
         if accounting:
             transform.explain_joins(counted or self.result.checks[-1], accounting, self.spec)
 
+    def keep_rules(self, table: Side, opener: Opener, opened: list[Side]) -> None:
+        """Check the table's own rules. They look at all of it, whatever the cut-off."""
+        spec = self.spec
+        others: dict[Relation, Side] = {}
+        for rule in spec.rules:
+            if rule.other is not None and rule.other not in others:
+                others[rule.other] = opener(SideSpec(rule.other, spec.target.connection))
+                opened.append(others[rule.other])
+        book = RuleBook(
+            table,
+            spec.rules,
+            others.__getitem__,
+            keys=spec.keys,
+            time_zone=spec.time_zone,
+            show_values=spec.show_values,
+            show_keys=spec.show_keys,
+        )
+        result, mismatches = book.check()
+        self.result.checks.append(result)
+        self.result.mismatches += mismatches
+
     def _duplicates(
         self, source: Side, target: Side, pairing: Pairing, window: Window, wanted: Mapping[CheckKind, CheckSpec]
     ) -> CheckResult:
@@ -556,25 +607,53 @@ def _attempt(spec: TableSpec, opener: Opener, window: Window | None) -> tuple[Ta
         rows_skipped=_rows_skipped(spec),
         metrics=_metrics(spec),
         rows_columns=tuple(name for check in spec.checks if check.kind == "rows" for name in check.columns or ()),
+        compared=spec.compared,
         transformed=spec.expect is not None,
         summed=bool(spec.expect and spec.expect.totals),
     )
     attempt = _Attempt(spec, result, window)
     opened: list[Side] = []
+    target: Side | None = None
+    history: History | None = None
     try:
         for side_spec in (*(side for side, _ in _read_from(spec)), spec.target):
             opened.append(opener(side_spec))
         source, target = opened[0], opened[-1]
-        if spec.expect is not None:
+        if not spec.compared:
+            attempt.stage = "rules"
+        elif spec.expect is not None:
             read = [side for side in opened[:-1] if isinstance(side, SparkSide)]
             joins = len(spec.expect.joins)
             source = ExpectedSide(read[: len(read) - joins], read[len(read) - joins :], target, spec)
+            if spec.expect.history is not None:
+                attempt.stage = "history"
+                history = History(target, spec.expect.history, spec.keys)
+                source.without(history.names)
+                whole = target.relation
+                condition = " AND ".join(f"({part}\n)" for part in (whole.filter, history.current) if part)
+                target.relation = replace(whole, filter=condition)
+                result.target_filter = f"current rows, {' '.join(history.current.split())}"
+                attempt.stage = "setup"
         result.source, result.target = source.label, target.label
         result.source_version, result.target_version = source.version, target.version
-        attempt.check(source, target)
+        if spec.compared:
+            attempt.check(source, target)
+        if history is not None and target is not None and isinstance(source, ExpectedSide):
+            attempt.stage = "history"
+            there = {column.name.casefold() for column in target.columns()}
+            found, mismatches = history.check([name for name in source.compared if name.casefold() in there])
+            result.checks.append(found)
+            result.mismatches += mismatches
+            target.relation = whole  # the rules look at every version
     except Exception as error:
         _log.debug("Table %s failed", spec.name, exc_info=True)
         result.checks.append(CheckResult(attempt.stage, Status.ERROR, describe(error)))
+    try:
+        if spec.rules and target is not None:
+            attempt.keep_rules(target, opener, opened)
+    except Exception as error:
+        _log.debug("The rules of %s failed", spec.name, exc_info=True)
+        result.checks.append(CheckResult("rules", Status.ERROR, describe(error)))
     finally:
         _close(opened)
     result.status = Status.worst(check.status for check in result.checks)
@@ -602,7 +681,7 @@ def _rows_skipped(spec: TableSpec) -> str | None:
         "totals": "the totals",
     }
     kinds = {check.kind for check in spec.checks}
-    if "rows" in kinds:
+    if "rows" in kinds or not spec.compared:
         return None
     compared = [text for kind, text in words.items() if kind in kinds]
     last = compared.pop() if compared else "nothing"

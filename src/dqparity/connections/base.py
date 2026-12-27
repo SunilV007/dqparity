@@ -140,6 +140,12 @@ _UNITY_FAILURES = (
         r"CONNECTION_NOT_FOUND|connection name \S+ was not found",
         "There is no Unity Catalog connection with this name. Check unity_connection.",
     ),
+    Failure(
+        r"FAILED_JDBC\.CONNECTION",
+        "Databricks couldn't connect to the server of this Unity Catalog connection. A server that offers no encrypted "
+        "connections is one cause: read it with server, auth and encrypt: false instead. Otherwise check the host, the "
+        "port, the firewall and the user of the connection.",
+    ),
 )
 
 

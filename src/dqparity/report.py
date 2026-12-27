@@ -77,8 +77,15 @@ def table_line(table: TableResult) -> str:
 def _row_count(table: TableResult) -> str:
     """The source's row count, when a row_count check read it."""
     counts = (m.source_value for c in table.checks if c.check == "row_count" for m in c.measures)
-    count = next(counts, None)
+    count = next(counts, None) or rows_ruled(table)
     return _count(int(count), "row") if count else ""
+
+
+def rows_ruled(table: TableResult) -> str | None:
+    """How many rows the rules looked at, in a table that isn't compared with anything."""
+    if table.compared:
+        return None
+    return next((m.target_value for c in table.checks if c.check == "rules" for m in c.measures), None)
 
 
 def not_checked_text(item: NotChecked) -> str:
@@ -88,7 +95,7 @@ def not_checked_text(item: NotChecked) -> str:
 
 def metrics_text(run: RunResult) -> str | None:
     """What was chosen and what wasn't, when that is the same in every table and isn't everything."""
-    chosen = {table.metrics for table in run.tables}
+    chosen = {table.metrics for table in run.tables if table.compared}
     if len(chosen) != 1 or chosen == {tuple(METRICS)}:
         return None
     (metrics,) = chosen
@@ -147,7 +154,10 @@ def steps(run: RunResult) -> dict[int, str]:
     for step in found:
         tables = [table for table in run.tables if table.step == step]
         schemas = dict.fromkeys(table.target.split(": ")[-1].rpartition(".")[0].split(".")[-1] for table in tables)
-        kinds = {"transformed" if table.transformed else "loaded from the source" for table in tables}
+        kinds = {
+            ("transformed" if table.transformed else "loaded from the source") if table.compared else "with rules"
+            for table in tables
+        }
         where = ", ".join(name for name in schemas if name)
         names[step] = f"Step {step}: {' and '.join(sorted(kinds))}" + (f" ({where})" if where else "")
     return names
@@ -177,7 +187,7 @@ def _wrap(text: str, indent: str, hanging: str = "  ") -> list[str]:
 
 def _table_lines(table: TableResult, saved_to: str | None) -> list[str]:
     lines = [table_line(table)]
-    lines += _wrap(f"{table.source} -> {table.target}", "  ")
+    lines += _wrap(f"{table.source} -> {table.target}" if table.compared else f"rules on {table.target}", "  ")
     if table.broken_inputs:
         lines += _wrap(upstream_text(table), "  ")
     if table.cutoff:
@@ -185,7 +195,7 @@ def _table_lines(table: TableResult, saved_to: str | None) -> list[str]:
     for check in table.checks:
         lines += _wrap(f"{check.check:<10}  {check.status.value:<5}  {check.message}", "  ", " " * 19)
     if table.mismatches:
-        lines.append("  rows that differ:")
+        lines.append(f"  {_rows_title(table)}:")
         for mismatch in table.mismatches[:_SHOWN]:
             lines += _wrap(_mismatch_text(mismatch), "    ")
         if len(table.mismatches) > _SHOWN:
@@ -195,8 +205,18 @@ def _table_lines(table: TableResult, saved_to: str | None) -> list[str]:
     return lines
 
 
+def _rows_title(table: TableResult) -> str:
+    ruled = [mismatch.kind == "breaks_rule" for mismatch in table.mismatches]
+    if all(ruled):
+        return "rows that break a rule"
+    return "rows that differ or break a rule" if any(ruled) else "rows that differ"
+
+
 def _mismatch_text(mismatch: Mismatch) -> str:
     keys = ", ".join(f"{name}={_value(value)}" for name, value in mismatch.keys.items())
+    if mismatch.kind == "breaks_rule":
+        value = f" ({mismatch.column} is {_value(mismatch.target_value)})" if mismatch.column else ""
+        return f"{keys}  breaks: {mismatch.reason}{value}"
     kind = "changed" if mismatch.kind == "different" else mismatch.kind.replace("_", " ")
     text = f"{kind}  {keys}"
     if mismatch.column is not None:
@@ -243,7 +263,8 @@ def _status(status: Status) -> str:
 
 def _table_row(table: TableResult, saved_to: str | None) -> str:
     again = "<br><small>checked again</small>" if table.rechecked else ""
-    name = f"{escape(table.name)}<br><small>{escape(table.source)} &rarr; {escape(table.target)}</small>"
+    about = f"{escape(table.source)} &rarr; {escape(table.target)}" if table.compared else "rules"
+    name = f"{escape(table.name)}<br><small>{about}</small>"
     cells = (_status(table.status) + again, name, _details(table, saved_to))
     return "<tr>" + "".join(f"<td style='{_CELL}'>{cell}</td>" for cell in cells) + "</tr>"
 
@@ -261,7 +282,7 @@ def _details(table: TableResult, saved_to: str | None) -> str:
         shown = [escape(_mismatch_text(mismatch)) for mismatch in table.mismatches[:_SHOWN]]
         if len(table.mismatches) > _SHOWN:
             shown.append(escape(_more(len(table.mismatches) - _SHOWN, saved_to)))
-        parts.append("<p>Rows that differ</p>" + _list(shown))
+        parts.append(f"<p>{_rows_title(table).capitalize()}</p>{_list(shown)}")
     if table.not_compared:
         parts.append(f"<p>Not compared: {escape(_not_compared_text(table))}</p>")
     opened = "" if table.status is Status.PASS else " open"

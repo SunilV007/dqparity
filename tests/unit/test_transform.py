@@ -104,3 +104,42 @@ def test_the_accounting_adds_up():
     assert (
         found.text() == '100 in the input, 10 removed by the filter "a", 5 removed by keeping only the newest row by b'
     )
+
+
+HISTORY = {"from": "valid_from", "to": "valid_to"}
+
+
+def test_history_names_its_columns():
+    spec = load(
+        expect={"history": {**HISTORY, "current": "is_current", "step": "1ms", "end": "2999-12-31"}}
+    ).expect.history
+    assert (spec.start, spec.end, spec.current, spec.current_is_column) == (
+        "valid_from",
+        "valid_to",
+        "is_current",
+        True,
+    )
+    assert (spec.step_sql, spec.no_end.isoformat()[:10], spec.gaps) == ("'1' MILLISECOND", "2999-12-31", "fail")
+    assert not load(expect={"history": {**HISTORY, "current": "flag = 'Y'"}}).expect.history.current_is_column
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        ({"expect": {"history": {"from": "a"}}}, "expect.history.to is missing"),
+        ({"expect": {"history": {**HISTORY, "step": "1 day"}}}, "expect.history.step must be a time such as 1d"),
+        ({"expect": {"history": {**HISTORY, "end": 5}}}, "expect.history.end must be the date"),
+        ({"expect": {"history": {**HISTORY, "gaps": "no"}}}, "expect.history.gaps must be one of fail, warn, ignore"),
+        ({"expect": {"history": {**HISTORY, "currant": "a"}}}, "Did you mean current?"),
+        ({"expect": {"history": HISTORY}, "keys": []}, "keys is missing. A history table has several versions"),
+        (
+            {"expect": {"history": HISTORY}, "target": {"connection": "erp", "table": "a"}},
+            "history needs a table of the lakehouse or catalog",
+        ),
+        ({"expect": {"history": HISTORY, "group_by": ["id"], "totals": {"n": "count(*)"}}}, "isn't used with totals"),
+    ],
+)
+def test_wrong_history_is_explained(changes, said):
+    with pytest.raises(ConfigError) as error:
+        load(**changes)
+    assert said in str(error.value)

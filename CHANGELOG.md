@@ -1,5 +1,14 @@
 # Changes
 
+## 0.7.0
+
+- **Rules on the data:** `dqparity.rules()` checks unique keys, values that must be there, allowed values, ranges, references to
+  another table, conditions of your own and how new the data is. Each rule fails the table or only warns. The report shows how
+  many rows break it, and which. Rules work on tables in a lakehouse, a catalog, a warehouse or a database.
+- **History tables (SCD type 2):** `dqparity.expect(..., history={"from": ..., "to": ..., "current": ...})` compares the current
+  rows with the input and checks the periods of all versions: one current row for each key, no overlaps and no gaps.
+- **Databricks:** a Unity Catalog connection that can't reach its server now says what to check.
+
 ## 0.6.0 (2026-12-27)
 
 Everything since 0.3.0. Versions 0.4.0 and 0.5.0 weren't published.

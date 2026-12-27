@@ -10,13 +10,14 @@ from .model import NotChecked, RunResult
 if TYPE_CHECKING:
     from .drafting import draft, draft_from_pipeline
     from .mapping import TableMap, load_map, map_tables
+    from .rulebook import rules
     from .runner import run
     from .transform import Transformations, expect, transformations
 
 try:
     __version__ = version("dqparity")
 except PackageNotFoundError:  # the wheel is on sys.path without being installed
-    __version__ = "0.6.0"
+    __version__ = "0.7.0"
 
 __all__ = [
     "CheckFailed",
@@ -33,12 +34,14 @@ __all__ = [
     "expect",
     "load_map",
     "map_tables",
+    "rules",
     "run",
     "transformations",
 ]
 
 _LAZY = {
     "run": ".runner",
+    "rules": ".rulebook",
     "draft": ".drafting",
     "draft_from_pipeline": ".drafting",
     "map_tables": ".mapping",
