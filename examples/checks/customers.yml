@@ -1,0 +1,8 @@
+name: customers
+source: {table: sales.customers}
+target: {table: sales.customers}
+keys: [cust_no]                  # the source's name, although the column is renamed
+columns:
+  rename: {cust_no: customer_id} # the load gives the key a readable name
+  ignore: [etl_loaded_at]        # written by the load itself, so the source has nothing to compare it with
+# No cut-off: customers have no column that says when they changed.

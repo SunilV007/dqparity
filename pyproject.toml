@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dqparity"
+version = "0.6.0"
+description = "Data quality validation for data engineers: proves that loaded tables match their source."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Sunil V" }]
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = ["PyYAML>=6.0"]
+keywords = ["data quality", "data validation", "data engineering", "reconciliation", "etl", "spark", "delta", "microsoft fabric", "databricks"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Quality Assurance",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+odbc = ["pyodbc>=5.0"]
+postgres = ["psycopg[binary]>=3.2"]
+mysql = ["pymysql>=1.1"]
+dev = [
+    "build",
+    "mypy",
+    "psycopg[binary]>=3.2",
+    "pymysql>=1.1",
+    "pyodbc>=5.0",
+    "pyspark[connect]>=3.5",
+    "pytest",
+    "ruff",
+    "tzdata; sys_platform == 'win32'",
+    "types-PyYAML",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dqparity"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+markers = [
+    "spark: needs a local Spark session (pyspark and Java)",
+    "live: needs a real database",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["*.md"]  # the code in the documents is laid out for reading
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"*.ipynb" = ["F821"]  # notebooks have `spark` and `display` without importing them
+
+[tool.mypy]
+files = ["src"]
+mypy_path = ["src", "tests"]
+explicit_package_bases = true
+python_version = "3.11"
+check_untyped_defs = true
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "dqparity.*"
+disallow_untyped_defs = true

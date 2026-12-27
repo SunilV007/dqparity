@@ -1,0 +1,10 @@
+name: orders
+source: {table: sales.orders}
+target: {table: sales.orders}
+keys: [order_id]                 # so that a changed order shows which columns changed
+cutoff: {column: updated_at}     # orders change all day. The lag comes from dqparity.yml
+checks:
+  - schema: {severity: warn}     # a new source column that isn't loaded yet shouldn't stop the pipeline
+  - row_count
+  - totals: {tolerance: 0.01}    # a cent on a sum of money isn't worth stopping for
+  - rows: {sample: 50}           # enough differing orders to see a pattern

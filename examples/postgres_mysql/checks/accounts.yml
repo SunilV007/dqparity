@@ -1,0 +1,5 @@
+# From PostgreSQL.
+source: {connection: crm, table: public.accounts}
+target: {table: crm.accounts}
+keys: [account_id]
+cutoff: {column: updated_at}

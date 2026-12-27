@@ -1,0 +1,5 @@
+# From MySQL, where the schema is the database.
+source: {connection: shop, table: shop.orders}
+target: {table: shop.orders}
+keys: [order_id]
+time_zone: UTC                     # the zone that datetime columns are in

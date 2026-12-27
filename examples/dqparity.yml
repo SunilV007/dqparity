@@ -1,0 +1,11 @@
+# What every check file in checks/ shares.
+connections:
+  erp:
+    server: erp-sql.database.windows.net
+    database: erp
+    auth: entra                  # sign in as whoever runs the notebook, so there is no secret to store or rotate
+results:
+  schema: dq                     # keeps the evidence apart from the data it is about
+defaults:
+  source: {connection: erp}      # every table comes from the same database
+  cutoff: {lag: 15m}             # longer than the time between loads. Used by checks that name a cut-off column

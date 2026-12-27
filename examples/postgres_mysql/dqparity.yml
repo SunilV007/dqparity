@@ -1,0 +1,16 @@
+# PostgreSQL and MySQL by server name. On Fabric, `fabric_connection: <name>` can replace all four settings of a connection.
+connections:
+  crm:
+    type: postgres                 # needs psycopg[binary]
+    server: crm.example.com
+    database: crm
+    auth: {user: reader, password: {key_vault: "https://my-vault.vault.azure.net/", secret: crm-reader}}
+  shop:
+    type: mysql                    # also for MariaDB. Needs pymysql
+    server: shop.example.com
+    database: shop
+    auth: {user: reader, password: {key_vault: "https://my-vault.vault.azure.net/", secret: shop-reader}}
+results:
+  schema: dq
+defaults:
+  cutoff: {lag: 15m}               # used by checks that name a cut-off column
